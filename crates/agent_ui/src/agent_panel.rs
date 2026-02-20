@@ -1,9 +1,9 @@
 use std::{ops::Range, path::Path, rc::Rc, sync::Arc, time::Duration};
 
-use acp_thread::{AcpThread, AgentSessionInfo, MentionUri};
+use acp_thread::{AcpThread, AgentConnection, AgentSessionInfo, MentionUri};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol as acp;
-use agent_servers::AgentServer;
+use agent_servers::{AgentServer, AgentServerDelegate};
 use db::kvp::{Dismissable, KEY_VALUE_STORE};
 use project::{
     ExternalAgentServerName,
@@ -524,6 +524,8 @@ pub struct AgentPanel {
     selected_agent: AgentType,
     show_trust_workspace_message: bool,
     last_configuration_error_telemetry: Option<String>,
+    _history_connection: Option<Rc<dyn AgentConnection>>,
+    _history_connection_task: Task<()>,
 }
 
 impl AgentPanel {
@@ -803,6 +805,8 @@ impl AgentPanel {
             selected_agent: AgentType::default(),
             show_trust_workspace_message: false,
             last_configuration_error_telemetry: None,
+            _history_connection: None,
+            _history_connection_task: Task::ready(()),
         };
 
         // Initial sync of agent servers from extensions
@@ -980,6 +984,8 @@ impl AgentPanel {
         let project = self.project.clone();
         let fs = self.fs.clone();
         let is_via_collab = self.project.read(cx).is_via_collab();
+        let history_connection = self._history_connection.take();
+        self._history_connection_task = Task::ready(());
 
         const LAST_USED_EXTERNAL_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
 
@@ -1028,6 +1034,8 @@ impl AgentPanel {
                     }
                 }
             };
+
+            drop(history_connection);
 
             let server = ext_agent.server(fs, thread_store);
             this.update_in(cx, |agent_panel, window, cx| {
@@ -1087,24 +1095,84 @@ impl AgentPanel {
         })
     }
 
-    fn history_kind_for_selected_agent(&self, cx: &App) -> Option<HistoryKind> {
+    fn history_kind_for_selected_agent(&self, _cx: &App) -> Option<HistoryKind> {
         match self.selected_agent {
             AgentType::NativeAgent => Some(HistoryKind::AgentThreads),
             AgentType::TextThread => Some(HistoryKind::TextThreads),
             AgentType::Gemini
             | AgentType::ClaudeAgent
             | AgentType::Codex
-            | AgentType::Custom { .. } => {
-                if self.acp_history.read(cx).has_session_list() {
-                    Some(HistoryKind::AgentThreads)
-                } else {
-                    None
-                }
-            }
+            | AgentType::Custom { .. } => Some(HistoryKind::AgentThreads),
         }
     }
 
+    fn ensure_history_session_list(&mut self, cx: &mut Context<Self>) {
+        if self.acp_history.read(cx).has_session_list() {
+            return;
+        }
+        let Some(ext_agent) = self.selected_external_agent() else {
+            return;
+        };
+        if matches!(ext_agent, ExternalAgent::NativeAgent) {
+            return;
+        }
+        if self.project.read(cx).is_via_collab() {
+            return;
+        }
+
+        let server = ext_agent.server(self.fs.clone(), self.thread_store.clone());
+        let project = &self.project;
+        let acp_history = self.acp_history.clone();
+
+        let mut worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        worktrees.sort_by(|l, r| {
+            l.read(cx)
+                .is_single_file()
+                .cmp(&r.read(cx).is_single_file())
+        });
+        let root_dir: Option<Arc<Path>> = worktrees.iter().find_map(|worktree| {
+            let worktree = worktree.read(cx);
+            if worktree.is_single_file() {
+                Some(worktree.abs_path().parent()?.into())
+            } else {
+                Some(worktree.abs_path())
+            }
+        });
+
+        let delegate = AgentServerDelegate::new(
+            project.read(cx).agent_server_store().clone(),
+            project.clone(),
+            None,
+            None,
+        );
+
+        let connect_task = server.connect(root_dir.as_deref(), delegate, cx);
+
+        self._history_connection_task = cx.spawn(async move |this, cx| {
+            let (connection, _login) = match connect_task.await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    log::warn!("Failed to connect for session history: {err:#}");
+                    return;
+                }
+            };
+
+            cx.update(|cx| {
+                let session_list = connection.session_list(cx);
+                acp_history.update(cx, |history, cx| {
+                    history.set_session_list(session_list, cx);
+                });
+            });
+
+            this.update(cx, |panel, _cx| {
+                panel._history_connection = Some(connection);
+            })
+            .log_err();
+        });
+    }
+
     fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_history_session_list(cx);
         let Some(kind) = self.history_kind_for_selected_agent(cx) else {
             return;
         };
@@ -1191,6 +1259,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_history_session_list(cx);
         if self.history_kind_for_selected_agent(cx).is_none() {
             return;
         }
